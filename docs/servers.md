@@ -48,7 +48,12 @@ variables in the shell too if you changed them in `mcp.json` (the Terminal short
 
 **Ranking.** Keyword search (SQLite FTS5 / BM25, English word stems: `operators` also finds `operator`) always
 runs, as several rankings: passages with any of the words, with the words side by side (`"harmonic oscillator"`),
-and with all topic words of the query or of `english_query`. With an embedding model, semantic ranking is added;
+and with all topic words of the query or of `english_query`. A Turkish query (Turkish letters, function words such
+as `nedir`, or endings such as `-nin`, `-larin`, also typed without Turkish letters) adds the any-word and all-words
+rankings with each word longer than six letters cut to its first six as a prefix (`"anayas"*` finds `anayasanın`,
+`anayasada`), since the porter stemmer knows only English endings. The index drops the marks of ç ğ ö ş ü and
+stores ı as i, so `isik` finds `ışık`.
+With an embedding model, semantic ranking is added;
 all are merged with reciprocal-rank fusion; optional cross-encoder re-ranking with `LOCAL_LIBRARY_RERANK_MODEL`
 (e.g. `BAAI/bge-reranker-v2-m3`, extra `[rerank]`). Tables of contents and index pages come after the passages,
 and one file has at most three hits in a row, so the hits come from several books. A database from an older

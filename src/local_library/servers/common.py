@@ -78,8 +78,16 @@ def zim_files() -> list[Path]:
     return sorted(files, key=lambda p: p.name)
 
 
+def fold_dotless_i(text: str) -> str:
+    """Turkish dotless ı as i, in the keyword index and in queries. The tokenizer already drops the marks of ç ğ ö ş
+    ü İ (ışık is stored as ısık, IŞIK as isik), but ı is a letter of its own to it; folded, a query typed without
+    Turkish letters ("isik") finds the text with them ("ışık")."""
+    return text.replace("ı", "i")
+
+
 def _words(text: str) -> list[str]:
-    return [w.lower() for w in re.findall(r"\w+", text or "", flags=re.UNICODE)]
+    # Turkish İ: str.lower() would make it "i" plus a combining dot
+    return [w.lower() for w in re.findall(r"\w+", fold_dotless_i((text or "").replace("İ", "i")), flags=re.UNICODE)]
 
 
 # Words that carry no topic; they split the word pairs of fts_phrases and are left out of fts_all.
@@ -87,6 +95,36 @@ STOP_WORDS = set(
     "a an the of in on at to for from by with and or is are was be as it its this that these those how what why "
     "when which who do does into than then there their about over under between".split()
 )
+TURKISH_LETTERS = "çğıöşüâîû"
+_ASCII = str.maketrans(TURKISH_LETTERS, "cgiosuaiu")
+# Turkish question words, conjunctions and postpositions, also as typed without Turkish letters ("icin", "nasil").
+# "de"/"da" stay out ("de Broglie", "de Sitter").
+_TURKISH_FUNCTION_WORDS = (
+    "ve veya ile bir bu şu için gibi ki mi mı mu mü midir mıdır mudur müdür ne nedir nelerdir nasıl neden niçin "
+    "nerede hangi hangisi kim kimdir olan olarak ise daha en çok her arasında arasındaki göre kadar sonra önce "
+    "hakkında üzerine nasıldır yok".split()
+)
+TURKISH_STOP_WORDS = {
+    f(w) for w in _TURKISH_FUNCTION_WORDS for f in (str, fold_dotless_i, lambda w: w.translate(_ASCII))
+}
+STOP_WORDS |= TURKISH_STOP_WORDS
+# Function words that are English words too do not make a query Turkish.
+_TURKISH_HINTS = TURKISH_STOP_WORDS - {"her", "en", "ne", "once", "su"}
+# Case and possessive endings that English words hardly have; they tell a query typed without Turkish letters
+# ("entropinin istatistiksel tanimi") from an English one.
+_TURKISH_ENDINGS = (
+    "nin", "nun", "leri", "lari", "lerin", "larin", "larda", "lerde", "masi", "mesi", "ligi", "lugu", "ligin",
+    "lugun", "daki", "deki", "taki", "teki", "iyla", "iyle", "uyla", "uyle", "sini", "sina", "sine",
+)  # fmt: skip
+
+
+def looks_turkish(text: str) -> bool:
+    """A query with Turkish letters, Turkish function words or Turkish word endings, also typed without Turkish
+    letters ("isik nedir", "entropinin tanimi"). English queries do not get the prefix rankings: porter already
+    finds their word forms, and prefixes ("operat"* for "operators") only add noise."""
+    if any(c in TURKISH_LETTERS for c in (text or "").lower()):
+        return True
+    return any(w in _TURKISH_HINTS or (len(w) > 5 and w.endswith(_TURKISH_ENDINGS)) for w in _words(text))
 
 
 def fts_query(*texts: str) -> str:
@@ -116,6 +154,24 @@ def fts_all(text: str) -> str:
     """An FTS5 query for passages with every topic word of one text; empty for fewer than two such words."""
     words = list(dict.fromkeys(w for w in _words(text) if len(w) > 1 and w not in STOP_WORDS))
     return " AND ".join(f'"{w}"' for w in words[:16]) if len(words) > 1 else ""
+
+
+# Turkish adds its endings to the word ("anayasa", "anayasanın", "anayasadaki"), and the porter tokenizer only
+# knows English endings. A word's first letters stand for all its forms instead (fixed-prefix stemming, Can et al.,
+# JASIST 59(3), 2008). Six letters ranked best on Turkish Wikipedia physics and mathematics articles (five and seven
+# were close); a Snowball stemmer was slower and gave one word different stems ("anayasa" / "anayasanın").
+PREFIX_LETTERS = 6
+
+
+def fts_prefixes(text: str, all_words: bool = False) -> str:
+    """An FTS5 query for the word forms of a text's topic words: a word longer than PREFIX_LETTERS letters is
+    searched by its first PREFIX_LETTERS letters as a prefix ("anayas"* finds "anayasanın"), a shorter one as it
+    is. Any of the words (OR) or, with all_words, every word (AND; empty for fewer than two words)."""
+    words = dict.fromkeys(w for w in _words(text) if len(w) > 1 and w not in STOP_WORDS)
+    terms = list(dict.fromkeys(f'"{w[:PREFIX_LETTERS]}"*' if len(w) > PREFIX_LETTERS else f'"{w}"' for w in words))
+    if all_words:
+        return " AND ".join(terms[:16]) if len(terms) > 1 else ""
+    return " OR ".join(terms[:32])
 
 
 def rrf(*rankings: list[int], k: int = 60) -> list[int]:

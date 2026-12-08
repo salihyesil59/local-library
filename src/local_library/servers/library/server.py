@@ -14,8 +14,8 @@ LOCAL_LIBRARY_DIR is indexed automatically: changed files are picked up on the n
 spread over several searches; `local-library index` does it in one go). Zotero, BibTeX and arXiv metadata are added with
 `local-library index`. ZIM archives are too large to index fully: a search with sources=zim fetches candidate articles
 through each archive's own full-text index and caches their sections. BM25 rankings (any word, words side by side,
-all words; with English word stems) and the embedding ranking are merged with reciprocal-rank fusion, then
-optionally re-ranked with a cross-encoder (LOCAL_LIBRARY_RERANK_MODEL). Tables of contents and indexes go last, and one
+all words; with English word stems, and by six-letter word prefixes for a Turkish query) and the embedding ranking
+are merged with reciprocal-rank fusion, then optionally re-ranked with a cross-encoder (LOCAL_LIBRARY_RERANK_MODEL). Tables of contents and indexes go last, and one
 file has at most PER_DOC hits in a row.
 
 Environment:
@@ -50,11 +50,14 @@ from local_library.servers.common import (
     NOTEBOOKS,
     connect,
     data_dir,
+    fold_dotless_i,
     from_blob,
     fts_all,
     fts_phrases,
+    fts_prefixes,
     fts_query,
     library_dir,
+    looks_turkish,
     make_embedder,
     rrf,
     running_lines,
@@ -85,6 +88,9 @@ AUTO_INDEX_BUDGET = 20  # seconds of indexing per search; a large first index co
 
 # porter: "operators" also finds "operator", "inequalities" finds "inequality" (the books are mostly English)
 FTS_TOKENIZER = "porter unicode61 remove_diacritics 2"
+# What the keyword index holds of a chunk; an index made by another version is rebuilt once (see _update_fts).
+# 2: dotless ı folded to i (fold_dotless_i)
+FTS_TEXT_VERSION = "2"
 PER_DOC = 3  # hits of one file in a row at most; more of it follow the other files' hits
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS docs (
@@ -106,6 +112,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 CREATE INDEX IF NOT EXISTS chunks_doc ON chunks(doc_id, ord);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, tokenize='{FTS_TOKENIZER}');
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
@@ -176,14 +183,18 @@ class Library:
     # -- storage -------------------------------------------------------------
 
     def _update_fts(self) -> None:
-        """Rebuild the keyword index of an older database with the current tokenizer (a few seconds)."""
+        """Rebuild the keyword index of an older database with the current tokenizer and FTS_TEXT_VERSION (a few
+        seconds)."""
         row = self.conn.execute("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'").fetchone()
-        if FTS_TOKENIZER in row["sql"]:
+        version = self.conn.execute("SELECT value FROM meta WHERE key = 'fts_text'").fetchone()
+        if FTS_TOKENIZER in row["sql"] and version and version["value"] == FTS_TEXT_VERSION:
             return
-        print("rebuilding the keyword index (once) ...", file=sys.stderr)
-        self.conn.execute("DROP TABLE chunks_fts")
-        self.conn.executescript(SCHEMA)
-        self.conn.execute("INSERT INTO chunks_fts (rowid, text) SELECT id, text FROM chunks")
+        if self.conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone():
+            print("rebuilding the keyword index (once) ...", file=sys.stderr)
+            self.conn.execute("DROP TABLE chunks_fts")
+            self.conn.executescript(SCHEMA)
+            self.conn.execute("INSERT INTO chunks_fts (rowid, text) SELECT id, replace(text, 'ı', 'i') FROM chunks")
+        self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('fts_text', ?)", (FTS_TEXT_VERSION,))
         self.conn.commit()
 
     @staticmethod
@@ -234,7 +245,9 @@ class Library:
                     "INSERT INTO chunks (doc_id, ord, locator, text, embedding) VALUES (?, ?, ?, ?, ?)",
                     (doc_id, ord_, locator, text, blob),
                 )
-                self.conn.execute("INSERT INTO chunks_fts (rowid, text) VALUES (?, ?)", (cur.lastrowid, text))
+                self.conn.execute(
+                    "INSERT INTO chunks_fts (rowid, text) VALUES (?, ?)", (cur.lastrowid, fold_dotless_i(text))
+                )
                 ord_ += 1
         self.conn.commit()
         return ord_
@@ -516,12 +529,16 @@ class Library:
 
         # 1) keyword rankings (BM25): any of the words; the words side by side; all words of the query, and all
         # of the English terms. A passage that is in several of them is about the topic, not only near it.
+        # A Turkish query adds the same by word prefixes (any, all), which find the forms with other endings.
+        turkish = looks_turkish(query)
         keyword_rankings: list[list[int]] = []
         for match in (
             fts_query(query, english_query),
             fts_phrases(query, english_query),
             fts_all(query),
             fts_all(english_query),
+            fts_prefixes(query) if turkish else "",
+            fts_prefixes(query, all_words=True) if turkish else "",
         ):
             if match:
                 keyword_rankings.append(

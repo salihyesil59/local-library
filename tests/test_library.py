@@ -4,7 +4,7 @@ import pymupdf
 import pytest
 from libzim.writer import Creator, Hint, Item, StringProvider
 
-from local_library.servers.common import HashEmbedder, connect, fts_all, fts_phrases
+from local_library.servers.common import HashEmbedder, connect, fts_all, fts_phrases, fts_prefixes, looks_turkish
 from local_library.servers.library.server import (
     FTS_TOKENIZER,
     PER_DOC,
@@ -326,6 +326,43 @@ def test_a_word_finds_its_other_forms(tmp_path):
     assert library.search("raising", sources="library")
 
 
+def test_prefix_queries_and_turkish_detection():
+    assert fts_prefixes("anayasanın temel hakları nedir") == '"anayas"* OR "temel" OR "haklar"*'
+    assert fts_prefixes("anayasanın temel hakları nedir", all_words=True) == '"anayas"* AND "temel" AND "haklar"*'
+    assert fts_prefixes("İstanbul") == '"istanb"*'
+    assert fts_prefixes("anayasa", all_words=True) == ""
+    assert looks_turkish("elektronun manyetik momenti nasıl ölçülür")
+    assert looks_turkish("türev nedir")
+    assert looks_turkish("isik nedir")  # typed without Turkish letters
+    assert looks_turkish("entropinin istatistiksel tanimi")
+    assert not looks_turkish("quantum harmonic oscillator ladder operators")
+    assert not looks_turkish("her derivation of the corollary once more")
+
+
+def test_a_turkish_word_finds_its_forms_with_other_endings(tmp_path):
+    library = keyword_library(
+        tmp_path,
+        {
+            "anayasa.txt": "Anayasada temel haklar ve özgürlükler güvence altındadır.",
+            "other.txt": "Kara deliklerin olay ufkundan ışık kaçamaz.",
+        },
+    )
+    hits = library.search("anayasanın güvencesi", sources="library")
+    assert [Path(h["path"]).name for h in hits] == ["anayasa.txt"]
+
+
+def test_a_query_without_turkish_letters_finds_the_text_with_them(tmp_path):
+    library = keyword_library(
+        tmp_path,
+        {
+            "isik.txt": "IŞIK hızı sabittir; ışığın hızı her gözlemci için aynıdır.",
+            "other.txt": "Anayasada temel haklar güvence altındadır.",
+        },
+    )
+    for query in ("isigin hizi", "ışık hızı", "ISIK"):
+        assert [Path(h["path"]).name for h in library.search(query, sources="library")] == ["isik.txt"], query
+
+
 def test_words_side_by_side_rank_above_words_apart(tmp_path):
     apart = "Bell rang. " + "An inequality holds here. " * 3 + "Bell towers. " * 2
     library = keyword_library(
@@ -366,3 +403,19 @@ def test_an_older_keyword_index_is_rebuilt_with_stemming(tmp_path):
     no_embed.embed = lambda texts, query=False: None
     library = Library(db, zim_paths=[], embedder=no_embed)
     assert [h["id"] for h in library.search("operators", sources="text")] == [7]
+
+
+def test_an_older_keyword_index_is_rebuilt_with_dotless_i_folded(tmp_path):
+    db = tmp_path / "old.sqlite"
+    old = connect(db)
+    old.executescript(SCHEMA)  # the current tokenizer, but no fts_text version: ı is still in the index
+    old.execute("INSERT INTO docs (id, path, kind, title) VALUES (1, 'x.txt', 'text', 'x')")
+    old.execute("INSERT INTO chunks (id, doc_id, ord, text) VALUES (7, 1, 0, 'Işığın kırılması.')")
+    old.execute("INSERT INTO chunks_fts (rowid, text) VALUES (7, 'Işığın kırılması.')")
+    old.commit()
+    old.close()
+    no_embed = HashEmbedder()
+    no_embed.embed = lambda texts, query=False: None
+    library = Library(db, zim_paths=[], embedder=no_embed)
+    assert [h["id"] for h in library.search("kirilmasi", sources="text")] == [7]
+    assert library.search("kirilmasi", sources="text")[0]["text"] == "Işığın kırılması."  # shown as written
