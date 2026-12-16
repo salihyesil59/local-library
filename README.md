@@ -93,6 +93,10 @@ your folders differ. Details: [docs/servers.md](docs/servers.md).
 
 Requirements: Python 3.10+ (3.13 recommended). All commands are for PowerShell.
 
+[scripts/install-windows.ps1](scripts/install-windows.ps1) does the steps below and installs the skills for pi in
+one run (`-Agent claude` for Claude Code, `-InstallDir` for another folder; running it again updates):
+`powershell -ExecutionPolicy Bypass -File install-windows.ps1`. By hand:
+
 ```powershell
 cd $HOME\Github\ai
 git clone https://github.com/salihyesil59/local-library
