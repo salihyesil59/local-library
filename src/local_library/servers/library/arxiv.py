@@ -7,6 +7,7 @@ import urllib.parse
 from pathlib import Path
 
 from local_library.servers.common import MAX_OUTPUT, cache_dir, http_get, library_dir, strip_running_lines, truncate
+from local_library.servers.library.extract import Pdf
 
 PAGE_BUDGET = MAX_OUTPUT - 400  # characters of whole pages in one reply (the rest is the header and a note)
 
@@ -74,13 +75,11 @@ def read_pages(path, label: str, page: int, pages: int, query: str = "", running
     Only whole pages are returned: when the pages asked for are longer than one reply, the reply ends with the
     page to go on with. With `running` (a library PDF's running_lines) its running heads and footers are
     left out, as in the index."""
-    import pymupdf
-
-    with pymupdf.open(path) as doc:
-        total = doc.page_count
+    with Pdf(path) as pdf:
+        total = len(pdf)
         if query.strip():
             q = query.strip().lower()
-            matching = [n for n in range(1, total + 1) if q in doc[n - 1].get_text().lower()]
+            matching = [n for n in range(1, total + 1) if q in pdf.text(n).lower()]
             if not matching:
                 return f"{label} ({total} pages): No pages found containing '{query}'."
             head = f"{label} ({total} pages, found '{query}' on pages {matching}):"
@@ -90,7 +89,7 @@ def read_pages(path, label: str, page: int, pages: int, query: str = "", running
             wanted = list(range(max(page, 1), min(page + pages - 1, total) + 1))
         shown, used = [], len(head)
         for n in wanted:
-            body = doc[n - 1].get_text()
+            body = pdf.text(n)
             if running:
                 body = strip_running_lines([body], running, start=n)[0]
             text = f"--- page {n} ---\n{body}"

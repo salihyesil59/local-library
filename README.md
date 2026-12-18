@@ -1,7 +1,7 @@
 # local-library
 
 An offline library for local AI models and coding agents. It searches your own books, papers and notes on any
-subject (PDF, .md, .txt), offline Wikipedia and offline programming documentation, without internet, and it can
+subject (PDF, .docx, .md, .txt), offline Wikipedia and offline programming documentation, without internet, and it can
 search the web when you need something newer. Use it from the command line, as skills of a coding agent such as
 [pi](https://github.com/badlogic/pi-mono) or Claude Code (`local-library skills install`), or as an MCP server in any
 MCP client.
@@ -48,8 +48,8 @@ local-library skills install                                # install the agent 
   letters of each longer word. Turkish letters may be left out: `isigin hizi` finds `ışığın hızı`.
 - Running heads and footers of PDFs (a book's title or a copyright line on every page) are left out of the index
   and of the pages `read` shows, so they do not match every search for their words. An index from an older
-  version keeps them until `local-library index --force` (about two minutes for 664 files; embeddings are made again
-  if a backend is set).
+  version keeps them until `local-library index --force` (about five minutes for 748 files, 208 of them PDF books;
+  embeddings are made again if a backend is set).
 - `local-library index` lists the PDFs that have no text: scans, which need OCR (e.g. `ocrmypdf`) before they can be
   searched.
 - A search takes about 0.4 s once the files are in the OS cache (measured on Windows 11 with 664 files
@@ -113,9 +113,10 @@ first with `.venv\Scripts\Activate.ps1`. If PowerShell blocks scripts, run
 1. **Offline data:** put Kiwix ZIM archives (Wikipedia, DevDocs) into `LOCAL_LIBRARY_ZIM_DIR` (e.g.
    `C:\Users\you\wiki-zim`) and your PDFs into `LOCAL_LIBRARY_DIR` (e.g. `C:\Users\you\local-library`), or
    download them with `local-library data`. See [docs/offline-data.md](docs/offline-data.md).
-2. **Index** (optional): `local-library index` indexes the library at once (~20 s for 560 files). Without it, searches
+2. **Index** (optional): `local-library index` indexes the library at once (a few minutes for 200 books). Without it, searches
    index new and changed files as they go.
-3. **Semantic ranking** (optional): needs an embedding model such as **Qwen3-Embedding-0.6B** on an
+3. **Semantic ranking** (optional): needs an embedding model such as **Qwen3-Embedding-0.6B** or
+   **Kagan-Bilge-embedding-1B** (Turkish) on an
    OpenAI-compatible server (`LOCAL_LIBRARY_BASE_URL`, `LOCAL_LIBRARY_EMBED_MODEL`). Keyword search needs nothing else.
 
 <details>
@@ -140,14 +141,14 @@ under `~`.
 
 | Variable | Default | Used for |
 |---|---|---|
-| `LOCAL_LIBRARY_DIR` | `%USERPROFILE%\local-library` | your PDF / .md / .txt files, indexed automatically |
+| `LOCAL_LIBRARY_DIR` | `%USERPROFILE%\local-library` | your PDF / .docx / .md / .txt files, indexed automatically |
 | `LOCAL_LIBRARY_ZIM_DIR` | `%USERPROFILE%\wiki-zim` | ZIM folders and/or files, separated by `;` (Linux: `:`) |
 | `LOCAL_LIBRARY_EMBED_BACKEND` | `server` (`none` on the command line) | `none` for keyword search only, `hash` in tests |
 | `LOCAL_LIBRARY_BASE_URL` | `http://localhost:8888/v1` | OpenAI-compatible server for embeddings |
 | `LOCAL_LIBRARY_API_KEY` | `local` | API key sent to that server |
 | `LOCAL_LIBRARY_EMBED_MODEL` | `default` | embedding model id on that server |
 | `LOCAL_LIBRARY_EMBED_BASE_URL` | `LOCAL_LIBRARY_BASE_URL` | server of the embedding model, when it is another one |
-| `LOCAL_LIBRARY_EMBED_QUERY_TASK` | retrieval instruction for Qwen3-Embedding | instruction put before queries; empty turns it off |
+| `LOCAL_LIBRARY_EMBED_QUERY_TASK` | retrieval instruction for Qwen3-Embedding and Kagan-Bilge-embedding | instruction put before queries; empty turns it off |
 | `LOCAL_LIBRARY_RERANK_MODEL` | | optional cross-encoder for `library` (extra `[rerank]`) |
 
 The library is one folder of your own: its subfolders are your topics (the examples above use a physics
@@ -178,7 +179,8 @@ src/local_library/
   web.py            web search and page reading (local-library web)
   agent_skills/     the SKILL.md files that local-library skills install writes
   data.py           ZIM and arXiv downloads (local-library data)
-  servers/          the library MCP server (+ zim, arxiv, importers);
+  servers/          the library MCP server (+ zim, arxiv, importers, extract: text of PDF and .docx files,
+                    vectors: embeddings in memory);
                     common.py (settings, embeddings), bibtex.py
 config/             mcp.json templates (Windows, Linux)
 docs/               MCP server, offline data

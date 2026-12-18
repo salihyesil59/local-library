@@ -1,10 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import pymupdf
 import pytest
 from libzim.writer import Creator, Hint, Item, StringProvider
 
+from documents import make_docx, make_pdf
 from local_library.servers.common import HashEmbedder, connect, fts_all, fts_phrases, fts_prefixes, looks_turkish
+from local_library.servers.library.extract import Pdf, docx_text
 from local_library.servers.library.server import (
     FTS_TOKENIZER,
     PER_DOC,
@@ -14,14 +16,6 @@ from local_library.servers.library.server import (
     html_sections,
     strip_running_lines,
 )
-
-
-def make_pdf(path, pages):
-    doc = pymupdf.open()
-    for text in pages:
-        page = doc.new_page()
-        page.insert_textbox(pymupdf.Rect(50, 50, 550, 800), text)
-    doc.save(path)
 
 
 class Article(Item):
@@ -130,6 +124,61 @@ def test_running_heads_are_left_out_of_index_and_read_and_scans_are_listed(tmp_p
     assert "Field Theory Notes" not in page3 and "gamma field on page 3." in page3
     assert [Path(p).name for p in library.textless()] == ["scan.pdf"]
     assert library.textless(papers / "elsewhere") == []
+
+
+def test_pdf_text_joins_words_split_at_line_ends(tmp_path):
+    make_pdf(tmp_path / "a.pdf", ["The foun-\ndations of caf\xe9 physics.", "Second page."], title="Foundations")
+    with Pdf(tmp_path / "a.pdf") as pdf:
+        assert len(pdf) == 2 and pdf.title == "Foundations"
+        assert "The foundations of caf\xe9 physics." in pdf.text(1) and "\r" not in pdf.text(1)
+        assert pdf.text(2).strip() == "Second page."
+
+
+def test_pdfs_are_read_from_several_threads(tmp_path):
+    words = "alpha beta gamma delta".split()
+    for w in words:
+        make_pdf(tmp_path / f"{w}.pdf", [f"{w} page {n}" for n in range(1, 31)])
+
+    def read(w):
+        with Pdf(tmp_path / f"{w}.pdf") as pdf:
+            return [pdf.text(n).strip() for n in range(1, 31)]
+
+    with ThreadPoolExecutor(8) as pool:
+        for w, pages in zip(words * 4, pool.map(read, words * 4), strict=True):
+            assert pages == [f"{w} page {n}" for n in range(1, 31)]
+
+
+DOCX_BODY = """
+<w:p><w:pPr><w:tabs><w:tab w:val="left"/></w:tabs></w:pPr><w:r><w:t>Işığın </w:t></w:r><w:r><w:t>kırılması</w:t></w:r></w:p>
+<w:p/>
+<w:p><w:r><w:t>Ad</w:t><w:tab/><w:t>Değer</w:t><w:br/><w:t>yeni satır</w:t></w:r>
+  <w:del><w:r><w:delText>silinmiş</w:delText></w:r></w:del></w:p>
+<w:tbl>
+  <w:tr><w:tc><w:p><w:r><w:t>Madde</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Kırılma indisi</w:t></w:r></w:p></w:tc></w:tr>
+  <w:tr><w:tc><w:p><w:r><w:t>Su</w:t></w:r></w:p></w:tc><w:tc>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>1,33</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr>
+</w:tbl>
+<w:sdt><w:sdtContent><w:p><w:r><w:t>Son paragraf.</w:t></w:r></w:p></w:sdtContent></w:sdt>
+"""
+
+
+def test_docx_paragraphs_and_tables_are_indexed_and_read(tmp_path, monkeypatch):
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    make_docx(papers / "optik.docx", DOCX_BODY)
+    make_docx(papers / "other.docx", "<w:p><w:r><w:t>Noether.</w:t></w:r></w:p>", main="word/document2.xml")
+    (papers / "~$optik.docx").write_bytes(b"lock file of an open document")
+    (papers / "broken.docx").write_bytes(b"not a zip file")
+    assert docx_text(papers / "optik.docx") == (
+        "Işığın kırılması\n\nAd\tDeğer\nyeni satır\n\nMadde | Kırılma indisi\nSu | 1,33\n\nSon paragraf."
+    )
+    monkeypatch.setenv("LOCAL_LIBRARY_DIR", str(papers))
+    library = Library(tmp_path / "docx.sqlite", zim_paths=[], embedder=HashEmbedder())
+    stats = library.index_folder(papers)
+    assert stats["indexed"] == 2 and stats["failed"] == 1
+    hit = library.search("kırılma indisi")[0]
+    assert hit["kind"] == "text" and hit["title"] == "optik" and "Su | 1,33" in hit["text"]
+    assert "Son paragraf." in library.read_file("optik.docx")
 
 
 def test_html_sections():

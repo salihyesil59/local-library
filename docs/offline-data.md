@@ -28,7 +28,7 @@ Browse newer releases at [download.kiwix.org/zim/wikipedia](https://download.kiw
 
 ## Your library
 
-Put books, lecture notes and papers on any subject (PDF / .md / .txt, subfolders included) into `LOCAL_LIBRARY_DIR`
+Put books, lecture notes and papers on any subject (PDF / .docx / .md / .txt, subfolders included) into `LOCAL_LIBRARY_DIR`
 (one subfolder per topic lets `--scope` pick topics; default
 `%USERPROFILE%\local-library`, on Linux `~/local-library`). The topics are yours to choose; nothing in local-library
 depends on a subject. As an example, free sources that work well for a physics and programming library:

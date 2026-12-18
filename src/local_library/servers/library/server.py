@@ -19,16 +19,21 @@ are merged with reciprocal-rank fusion, then optionally re-ranked with a cross-e
 file has at most PER_DOC hits in a row.
 
 Environment:
-  LOCAL_LIBRARY_DIR           your PDF / .md / .txt files (default ~/local-library); also holds the index
+  LOCAL_LIBRARY_DIR           your PDF / .docx / .md / .txt files (default ~/local-library); also holds the index
   LOCAL_LIBRARY_ZIM_DIR           ZIM folders and/or files, separated by os.pathsep (default ~/wiki-zim)
   LOCAL_LIBRARY_BASE_URL          model server (default http://localhost:8888/v1); LOCAL_LIBRARY_EMBED_BASE_URL for
                              embeddings from another one; LOCAL_LIBRARY_API_KEY is sent with each request
   LOCAL_LIBRARY_EMBED_MODEL       embedding model id on the server (default "default": Unsloth Studio's own)
-  LOCAL_LIBRARY_EMBED_QUERY_TASK  instruction put before queries (default: one for Qwen3-Embedding models)
+  LOCAL_LIBRARY_EMBED_QUERY_TASK  instruction put before queries (default: one for Qwen3-Embedding and
+                             Kagan-Bilge-embedding models)
   LOCAL_LIBRARY_RERANK_MODEL      optional cross-encoder, e.g. BAAI/bge-reranker-v2-m3 (local path or cache)
 
 Vectors are only comparable within one embedding model: the model is recorded in the database, and after a
 model change semantic ranking is off (keyword search still works) until `local-library index --reembed`.
+
+A program that uses Library itself can keep embedding out of indexing and searching: with embed_on_index=False they
+only store text, and embed_missing (with progress and stop) makes the vectors, also in another thread. Everything
+else of one Library object is for one thread at a time.
 
 Run:  local-library-mcp            (MCP server, stdio)
       local-library index              (index LOCAL_LIBRARY_DIR now; see --help for Zotero, BibTeX, arXiv)
@@ -51,7 +56,6 @@ from local_library.servers.common import (
     connect,
     data_dir,
     fold_dotless_i,
-    from_blob,
     fts_all,
     fts_phrases,
     fts_prefixes,
@@ -71,14 +75,19 @@ from local_library.servers.common import (
     zim_paths as configured_zim_paths,
 )
 from local_library.servers.library import arxiv, importers, zim
+from local_library.servers.library.extract import Pdf, file_text
+from local_library.servers.library.vectors import VectorCache
 from local_library.servers.library.zim import html_sections
 
 if TYPE_CHECKING:
+    import sqlite3
+    from collections.abc import Callable
+
     from local_library.servers.common import FastMCP
 
 CHUNK_CHARS = 2000
 CHUNK_OVERLAP = 200
-TEXT_SUFFIXES = {".pdf", ".md", ".txt"}
+TEXT_SUFFIXES = {".pdf", ".docx", ".md", ".txt"}
 META_COLUMNS = ("authors", "year", "doi", "url", "citekey")
 # `sources` names accepted by search -> doc kinds ("pdf" is the old name of "library")
 LIBRARY_KINDS = {"pdf", "text", "bib"}
@@ -111,6 +120,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     embedding BLOB
 );
 CREATE INDEX IF NOT EXISTS chunks_doc ON chunks(doc_id, ord);
+CREATE INDEX IF NOT EXISTS chunks_embedded ON chunks(doc_id) WHERE embedding IS NOT NULL;
+CREATE INDEX IF NOT EXISTS chunks_missing ON chunks(doc_id) WHERE embedding IS NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, tokenize='{FTS_TOKENIZER}');
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
@@ -136,10 +147,10 @@ def chunk_text(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP)
 
 
 def library_files(root: Path) -> list[tuple[Path, os.stat_result]]:
-    """The PDF, Markdown and text files under `root` with their size and modification time, sorted by path.
+    """The PDF, Word, Markdown and text files under `root` with their size and modification time, sorted by path.
     os.scandir reads both from the directory listing on Windows, so an unchanged library is checked without a
     system call per file (Path.rglob with is_file and stat made two). Hidden folders (.local-library with the index,
-    .git, ...) are skipped."""
+    .git, ...) and the lock files Word keeps beside an open document (~$name.docx) are skipped."""
     files, folders = [], [root]
     while folders:
         with os.scandir(folders.pop()) as entries:
@@ -147,13 +158,24 @@ def library_files(root: Path) -> list[tuple[Path, os.stat_result]]:
                 if entry.is_dir(follow_symlinks=False):
                     if not entry.name.startswith("."):
                         folders.append(Path(entry.path))
+                elif entry.name.startswith("~$"):
+                    continue
                 elif os.path.splitext(entry.name)[1].lower() in TEXT_SUFFIXES and entry.is_file():
                     files.append((Path(entry.path), entry.stat()))
     return sorted(files, key=lambda f: f[0])
 
 
 class Library:
-    def __init__(self, db_path: Path | None = None, zim_paths: list[str] | None = None, embedder=None):
+    """With embed_on_index=False indexing, also the indexing a search does, stores text only; the caller makes the
+    vectors with embed_missing."""
+
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        zim_paths: list[str] | None = None,
+        embedder=None,
+        embed_on_index: bool = True,
+    ):
         self.db_path = db_path or data_dir() / "library.sqlite"
         self.conn = connect(self.db_path)
         self.conn.execute("PRAGMA foreign_keys=ON")
@@ -164,7 +186,10 @@ class Library:
             if column not in existing:
                 self.conn.execute(f"ALTER TABLE docs ADD COLUMN {column} TEXT")
         self.embedder = embedder or make_embedder()
+        self.embed_on_index = embed_on_index
+        self._vectors = VectorCache(self.conn)
         self.stale_model = stored_embedding_model(self.conn, self.embedder)
+        self.conn.commit()
         if self.stale_model:
             print(
                 f"warning: library vectors come from {self.stale_model!r}, not {self.embedder.model!r}; "
@@ -234,11 +259,14 @@ class Library:
         self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
 
     def _add_chunks(self, doc_id: int, items: list[tuple[str, str]]) -> int:
-        """items: (locator, text). Embeds in batches when an embedder is available."""
+        """items: (locator, text). Embeds in batches when an embedder is available, unless embed_on_index is off."""
         ord_ = 0
         for batch_start in range(0, len(items), 32):
             batch = items[batch_start : batch_start + 32]
-            vectors = None if self.stale_model else self.embedder.embed([t for _, t in batch])
+            embed = self.embed_on_index and not self.stale_model
+            vectors = self.embedder.embed([t for _, t in batch]) if embed else None
+            if vectors is not None and not self._may_store_vectors(self.conn):
+                vectors = None
             for i, (locator, text) in enumerate(batch):
                 blob = to_blob(vectors[i]) if vectors is not None else None
                 cur = self.conn.execute(
@@ -301,7 +329,7 @@ class Library:
                 self.conn.execute("DELETE FROM docs WHERE id = ?", (row["id"],))
                 stats["removed"] += 1
         self.conn.commit()
-        stats["embedded_later"] = self.embed_missing()
+        stats["embedded_later"] = self.embed_missing() if self.embed_on_index else 0
         return stats
 
     def ensure_library(self) -> None:
@@ -327,41 +355,71 @@ class Library:
             row = self.conn.execute("SELECT running FROM docs WHERE path = ?", (str(path),)).fetchone()
             running = json.loads(row["running"]) if row and row["running"] else None
             return arxiv.read_pages(path, display_path(str(path)), page, pages, running=running)
-        body = path.read_text(encoding="utf-8", errors="replace")
+        body = file_text(path)
         parts = [body[i : i + 3000] for i in range(0, len(body), 3000)] or [""]
         total = len(parts)
         selected = [f"--- part {n} ---\n{parts[n - 1]}" for n in range(page, min(page + pages, total + 1))]
         more = f"\n\n[Read on: page={page + pages} of {total}]" if page + pages <= total else ""
         return truncate(f"{display_path(str(path))} ({total} parts)\n\n" + "\n\n".join(selected)) + more
 
-    def embed_missing(self, batch: int = 32) -> int:
-        """Embed chunks indexed while the embedding endpoint was unavailable."""
+    def _may_store_vectors(self, conn: sqlite3.Connection) -> bool:
+        """For the transaction that writes vectors: another process may have stored those of its own model since."""
+        self.stale_model = stored_embedding_model(conn, self.embedder)
+        return self.stale_model is None
+
+    def embed_missing(
+        self,
+        batch: int = 32,
+        progress: Callable[[int, int], None] | None = None,
+        stop: Callable[[], bool] | None = None,
+    ) -> int:
+        """Embed the chunks that have no vector yet (indexed with embed_on_index=False, or while the embedding
+        endpoint was unavailable) and return their number. `progress(done, total)` is called after each batch; total
+        grows when files are indexed meanwhile. When `stop()` is true it returns before the next batch, and the next
+        call goes on from there. It uses its own database connection, so it may run in another thread while this
+        Library searches and indexes."""
         done = 0
-        while self.embedder.available and not self.stale_model:
-            rows = self.conn.execute("SELECT id, text FROM chunks WHERE embedding IS NULL LIMIT ?", (batch,)).fetchall()
-            if not rows:
-                break
-            vectors = self.embedder.embed([r["text"] for r in rows])
-            if vectors is None:
-                break
-            self.conn.executemany(
-                "UPDATE chunks SET embedding = ? WHERE id = ?",
-                [(to_blob(v), r["id"]) for v, r in zip(vectors, rows, strict=True)],
-            )
-            self.conn.commit()
-            done += len(rows)
+        conn = connect(self.db_path)
+        try:
+            while self.embedder.available and not self.stale_model and not (stop and stop()):
+                rows = conn.execute("SELECT id, text FROM chunks WHERE embedding IS NULL LIMIT ?", (batch,)).fetchall()
+                if not rows:
+                    break
+                vectors = self.embedder.embed([r["text"] for r in rows])
+                if vectors is None:
+                    break
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._may_store_vectors(conn):
+                    break
+                # the text too: its file may have been indexed again meanwhile, and SQLite reuses the ids
+                conn.executemany(
+                    "UPDATE chunks SET embedding = ? WHERE id = ? AND text = ?",
+                    [(to_blob(v), r["id"], r["text"]) for v, r in zip(vectors, rows, strict=True)],
+                )
+                conn.commit()
+                done += len(rows)
+                if progress:
+                    left = conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL").fetchone()[0]
+                    progress(done, done + left)
+        finally:
+            conn.close()
         return done
 
-    def reembed(self) -> int:
-        """Drop all vectors and embed every chunk again with the current model (after a model change)."""
+    def reembed(
+        self, progress: Callable[[int, int], None] | None = None, stop: Callable[[], bool] | None = None
+    ) -> int:
+        """Drop all vectors and embed every chunk again with the current model (after a model change). For progress
+        and stop see embed_missing."""
         if self.embedder.embed(["ping"]) is None:
             raise RuntimeError(
                 f"Embedding model {self.embedder.model!r} is not reachable; load it on the model server first."
             )
         self.conn.execute("UPDATE chunks SET embedding = NULL")
         set_embedding_model(self.conn, self.embedder.model)
+        self._vectors.forget()
+        self.conn.commit()
         self.stale_model = None
-        return self.embed_missing()
+        return self.embed_missing(progress=progress, stop=stop)
 
     def index_records(self, records: list[dict], force: bool = False) -> dict:
         """Index reference records (from Zotero, BibTeX or arXiv metadata). A record with a PDF is
@@ -404,25 +462,23 @@ class Library:
             stats["chunks"] += self._add_chunks(doc_id, items)
             stats["indexed"] += 1
         self.conn.commit()
-        stats["embedded_later"] = self.embed_missing()
+        stats["embedded_later"] = self.embed_missing() if self.embed_on_index else 0
         return stats
 
     @staticmethod
     def _extract(path: Path) -> tuple[list[tuple[str, str]], str, dict[str, int]]:
         """A file's chunks, its title and, for a PDF, its running heads and footers (see running_lines)."""
         if path.suffix.lower() == ".pdf":
-            import pymupdf
-
             items = []
-            with pymupdf.open(path) as doc:
-                title = (doc.metadata or {}).get("title") or path.stem
-                pages = [page.get_text() for page in doc]
+            with Pdf(path) as pdf:
+                title = pdf.title or path.stem
+                pages = [pdf.text(n) for n in range(1, len(pdf) + 1)]
             running = running_lines(pages)
             for page_no, text in enumerate(strip_running_lines(pages, running), 1):
                 for chunk in chunk_text(text):
                     items.append((f"page {page_no}", chunk))
             return items, title, running
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = file_text(path)
         return [(f"part {i}", c) for i, c in enumerate(chunk_text(text), 1)], path.stem, {}
 
     def _set_running(self, doc_id: int, running: dict[str, int]) -> None:
@@ -509,7 +565,8 @@ class Library:
         self, query: str, k: int = 8, sources: str = "library,arxiv", english_query: str = "", scope: str = ""
     ) -> list[dict]:
         """scope: folders of the library, separated by commas (a notebook); only their files are searched, and
-        they are indexed first, so a file added a moment ago is found."""
+        they are indexed first, so a file added a moment ago is found. A hit's `score` is the cosine similarity
+        of query and passage; None without embeddings or while the passage has no vector."""
         wanted = {s.strip().lower() for s in sources.split(",") if s.strip()} or {"library", "arxiv"}
         kinds = set().union(*(SOURCE_KINDS.get(w, {w}) for w in wanted))
         prefixes = [""]
@@ -555,26 +612,17 @@ class Library:
                 )
 
         # 2) embedding ranking
-        dense_ids: list[int] = []
+        scores: dict[int, float] = {}  # the highest first
         qtexts = [t for t in (query, english_query) if t.strip()]
         qvecs = None if self.stale_model else self.embedder.embed(qtexts, query=True)
         if qvecs is not None:
-            qvec = qvecs.mean(axis=0)
-            rows = self.conn.execute(
-                f"""SELECT c.id, c.embedding FROM chunks c JOIN docs d ON d.id = c.doc_id
-                    WHERE c.embedding IS NOT NULL AND d.kind IN ({placeholders}) {within}""",
-                (*kinds, *scoped),
-            ).fetchall()
-            if rows:
-                np = load_numpy()
-                matrix = np.stack([from_blob(r["embedding"]) for r in rows])
-                if matrix.shape[1] == qvec.shape[0]:
-                    scores = matrix @ qvec
-                    top = np.argsort(-scores)[:50]
-                    dense_ids = [rows[i]["id"] for i in top]
+            docs = self.conn.execute(
+                f"SELECT d.id FROM docs d WHERE d.kind IN ({placeholders}) {within}", (*kinds, *scoped)
+            )
+            scores = self._vectors.scores(qvecs.mean(axis=0), self.embedder.model, [r["id"] for r in docs])
 
-        ranked = rrf(*keyword_rankings, dense_ids)[: max(k * 3, 20)]
-        hits = [self._chunk(cid) for cid in ranked]
+        ranked = rrf(*keyword_rankings, list(scores)[:50])[: max(k * 3, 20)]
+        hits = [{**self._chunk(cid), "score": scores.get(cid)} for cid in ranked]
         hits = self._rerank(query if not english_query else f"{query} / {english_query}", hits)
         # tables of contents and indexes match many words but say nothing: after the passages
         hits = [h for h in hits if not is_navigation(h["text"])] + [h for h in hits if is_navigation(h["text"])]
@@ -802,7 +850,7 @@ def index_main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="local-library index", description="Index documents and reference collections for semantic search"
     )
-    parser.add_argument("folder", nargs="?", help="folder with PDF/.md/.txt files (default: LOCAL_LIBRARY_DIR)")
+    parser.add_argument("folder", nargs="?", help="folder with PDF/.docx/.md/.txt files (default: LOCAL_LIBRARY_DIR)")
     parser.add_argument("--zotero", metavar="DIR", help="Zotero data folder (contains zotero.sqlite)")
     parser.add_argument("--bib", metavar="FILE", action="append", default=[], help=".bib file (repeatable)")
     parser.add_argument("--arxiv", metavar="JSONL", help="arXiv metadata JSONL (abstracts)")

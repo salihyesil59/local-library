@@ -87,7 +87,7 @@ Write-Host ""
 Write-Host "Done." -ForegroundColor Green
 Write-Host "Command line: $Exe"
 Write-Host "Restart $Agent to load the skills. web-search works now."
-Write-Host "For local-library: put your PDF / .md / .txt files into $LibraryDir, one subfolder per topic, then run:"
+Write-Host "For local-library: put your PDF / .docx / .md / .txt files into $LibraryDir, one subfolder per topic, then run:"
 Write-Host "  & `"$Exe`" index"
 Write-Host "  & `"$Exe`" skills$(if ($Agent -eq 'claude') { ' install --agent claude' } else { ' install' })"
 Write-Host "(the second command tells the skill which folders the library has; run it again after adding folders)."

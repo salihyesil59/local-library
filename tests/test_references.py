@@ -1,8 +1,7 @@
 import json
 import sqlite3
 
-import pymupdf
-
+from documents import make_pdf
 from local_library.servers.bibtex import format_entry, make_key, parse_bibtex, pdf_paths_from_file_field
 from local_library.servers.common import HashEmbedder
 from local_library.servers.library import importers
@@ -24,13 +23,6 @@ BIB = r"""
 @misc{broken, title = {no closing brace
 @book{feynman1964, author = "Feynman, Richard", title = "The Feynman Lectures", year = "1964"}
 """
-
-
-def make_pdf(path, text):
-    doc = pymupdf.open()
-    page = doc.new_page()
-    page.insert_textbox(pymupdf.Rect(50, 50, 550, 800), text)
-    doc.save(path)
 
 
 def test_parse_bibtex():
@@ -57,7 +49,7 @@ def test_make_key_and_format():
 
 def test_bibtex_import_indexes_pdf_with_metadata(tmp_path):
     (tmp_path / "papers").mkdir()
-    make_pdf(tmp_path / "papers" / "einstein.pdf", "Moving bodies and the electrodynamics of light.")
+    make_pdf(tmp_path / "papers" / "einstein.pdf", ["Moving bodies and the electrodynamics of light."])
     bib = tmp_path / "refs.bib"
     bib.write_text(BIB)
     records = importers.from_bibtex(bib)
@@ -103,7 +95,7 @@ def make_zotero(data_dir, pdf_name):
 
 def test_zotero_import(tmp_path):
     (tmp_path / "storage" / "ATTACH02").mkdir(parents=True)
-    make_pdf(tmp_path / "storage" / "ATTACH02" / "planck.pdf", "Energy elements of black body radiation.")
+    make_pdf(tmp_path / "storage" / "ATTACH02" / "planck.pdf", ["Energy elements of black body radiation."])
     make_zotero(tmp_path, "planck.pdf")
     records = importers.from_zotero(tmp_path)
     assert len(records) == 1

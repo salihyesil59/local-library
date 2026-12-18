@@ -260,11 +260,21 @@ def connect(path: Path) -> sqlite3.Connection:
 
 DEFAULT_EMBED_MODEL = "default"  # Unsloth Studio: the embedding model set up in its settings
 DEFAULT_QUERY_TASK = "Given a search query, retrieve relevant passages that answer the query"
+QUERY_TEMPLATE = "Instruct: {task}\nQuery: {text}"
+# Kagan-Bilge-embedding expects its instruction in Turkish
+BILGE_QUERY_TASK = "Bir soru verildiğinde, soruyu yanıtlayan pasajları getirin"
+BILGE_QUERY_TEMPLATE = "Yönerge: {task}\nSorgu: {text}"
+
+
+def is_bilge_embedding(model: str) -> bool:
+    return "bilge-embedding" in model.lower()
 
 
 def default_query_task(model: str) -> str:
-    """Qwen3-Embedding expects an instruction before queries (documents are embedded as they are). The server's
-    "default" embedding model is taken to be the recommended Qwen3-Embedding too."""
+    """Qwen3-Embedding and Kagan-Bilge-embedding expect an instruction before queries (documents are embedded as
+    they are). The server's "default" embedding model is taken to be the recommended Qwen3-Embedding too."""
+    if is_bilge_embedding(model):
+        return BILGE_QUERY_TASK
     return DEFAULT_QUERY_TASK if "qwen3-embedding" in model.lower() or model == DEFAULT_EMBED_MODEL else ""
 
 
@@ -276,7 +286,7 @@ class Embedder:
     If the endpoint is unreachable, `available` turns False and callers fall back to keyword (BM25) search.
 
     Queries get the instruction `LOCAL_LIBRARY_EMBED_QUERY_TASK` (default: a retrieval instruction for
-    Qwen3-Embedding models, none for other models; set it to an empty string to turn it off).
+    Qwen3-Embedding and Kagan-Bilge-embedding models, none for other models; set it to an empty string to turn it off).
     """
 
     def __init__(
@@ -297,7 +307,8 @@ class Embedder:
         if not self.available or not texts:
             return None
         if query and self.query_task:
-            texts = [f"Instruct: {self.query_task}\nQuery: {t}" for t in texts]
+            template = BILGE_QUERY_TEMPLATE if is_bilge_embedding(self.model) else QUERY_TEMPLATE
+            texts = [template.format(task=self.query_task, text=t) for t in texts]
         body = json.dumps({"model": self.model, "input": texts}).encode()
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -358,24 +369,21 @@ def make_embedder(env: dict[str, str] | None = None) -> Embedder:
 
 def stored_embedding_model(conn: sqlite3.Connection, embedder: Embedder) -> str | None:
     """Record which model produced the vectors in this database. Returns the recorded model when it differs from
-    the embedder's: vectors of different models are not comparable, so callers must not mix them."""
+    the embedder's: vectors of different models are not comparable, so callers must not mix them. A database
+    without any vector has nothing to mix and takes the embedder's model. The caller commits."""
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
     row = conn.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone()
-    if row is None:
-        set_embedding_model(conn, embedder.model)
+    if row and row["value"] == embedder.model:
         return None
-    return row["value"] if row["value"] != embedder.model else None
+    if row and conn.execute("SELECT 1 FROM chunks WHERE embedding IS NOT NULL LIMIT 1").fetchone():
+        return row["value"]
+    set_embedding_model(conn, embedder.model)
+    return None
 
 
 def set_embedding_model(conn: sqlite3.Connection, model: str) -> None:
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?)", (model,))
-    conn.commit()
 
 
 def to_blob(v: np.ndarray) -> bytes:
     return v.astype(load_numpy().float16).tobytes()
-
-
-def from_blob(b: bytes) -> np.ndarray:
-    np = load_numpy()
-    return np.frombuffer(b, dtype=np.float16).astype(np.float32)

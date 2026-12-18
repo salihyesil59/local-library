@@ -19,7 +19,7 @@ are also on the command line (`local-library search`, `read`, `wiki`, `docs`; se
 
 | Tool | Purpose |
 |---|---|
-| `search_library` | passages from your library (`LOCAL_LIBRARY_DIR`: PDF / .md / .txt, subfolders included, plus Zotero / BibTeX items) and offline arXiv abstracts; `sources=zim` also searches inside the offline Wikipedia and documentation archives. Any language, plus an optional `english_query`. `scope` limits it to folders of the library (comma separated). Hits show a chunk id, page and source, and authors / year / DOI / citekey when known |
+| `search_library` | passages from your library (`LOCAL_LIBRARY_DIR`: PDF / .docx / .md / .txt, subfolders included, plus Zotero / BibTeX items) and offline arXiv abstracts; `sources=zim` also searches inside the offline Wikipedia and documentation archives. Any language, plus an optional `english_query`. `scope` limits it to folders of the library (comma separated). Hits show a chunk id, page and source, and authors / year / DOI / citekey when known |
 | `read_library` | a hit with the passages around it (chunk id), or pages of a library file (`source` as a hit shows it); a reply that does not reach the end says what to read next (`[Read on: chunk M]`, `[Read on: page=P of T]`) |
 | `wikipedia` | Wikipedia article in any language (`lang`: en, tr, de, ...) from the `wikipedia_*` ZIM archives (TeX formulas kept); online as fallback, `online=True` skips the archive for very recent topics |
 | `docs` | offline programming documentation from the `devdocs_*` ZIM archives (Python, numpy, pandas, matplotlib, ...); code blocks keep their indentation |
@@ -28,7 +28,9 @@ are also on the command line (`local-library search`, `read`, `wiki`, `docs`; se
 
 **Indexing.** `LOCAL_LIBRARY_DIR` is indexed automatically: a search first picks up new and changed files
 (checked at most every 30 seconds; a large first index is spread over several searches, up to ~20 s each).
-`local-library index` indexes it in one go, about 20 s for 560 files. Scanned PDFs have no text and need OCR first.
+`local-library index` indexes it in one go, a few minutes for 200 books. Scanned PDFs have no text and need OCR first.
+PDFs are read with pypdfium2; of Word documents (.docx) the paragraphs and tables are indexed, a table row as one
+line, and `read_library` shows them in parts like a text file.
 `local-library index` and `--status` list the PDFs without text. Running heads and footers that repeat on a PDF's
 pages are left out of the index and of the pages `read_library` shows (the first one stays);
 `local-library index --force` applies this to files indexed by an older version.
@@ -84,13 +86,37 @@ database:
 - `library.sqlite` has a `docs` table (files, ZIM articles, references) and a `chunks` table: each chunk's text,
   page and, with embeddings, its vector (float16, 2 KB per chunk for Qwen3-Embedding-0.6B). `chunks_fts` is the
   BM25 index.
+- A running server reads the vectors into memory on the first semantic search (the size they have in the
+  database: 370 MB for 90,000 chunks of 2048 dimensions) and after that only new ones.
 
 **Changing the embedding model.** Vectors of different models are not comparable. Each database records the
 model that produced its vectors (`meta` table). After a model change, semantic ranking turns off and keyword
-search keeps working until `local-library index --reembed` embeds the library again. Qwen3-Embedding
-expects a task instruction before queries; the servers add one automatically for it and for the server's
-`default` embedding model (`LOCAL_LIBRARY_EMBED_QUERY_TASK`, empty turns it off).
+search keeps working until `local-library index --reembed` embeds the library again. A database without any
+vector takes the new model at once. Qwen3-Embedding expects a task instruction before queries; the servers add
+one automatically for it and for the server's `default` embedding model (`LOCAL_LIBRARY_EMBED_QUERY_TASK`, empty
+turns it off). Models with `bilge-embedding` in their name get theirs in Turkish (`Yönerge: ...`, `Sorgu: ...`).
 
 **Where the embeddings come from.** `POST /embeddings` of `LOCAL_LIBRARY_EMBED_BASE_URL`, else `LOCAL_LIBRARY_BASE_URL`,
 with `LOCAL_LIBRARY_API_KEY` as the bearer token, for the model `LOCAL_LIBRARY_EMBED_MODEL` (default `default`, the embedding
 model Unsloth Studio is set up with).
+
+## From Python
+
+A program can use the library in its own process and make the embeddings in the background:
+
+```python
+from local_library.servers.common import Embedder
+from local_library.servers.library.server import Library
+
+embedder = Embedder("http://127.0.0.1:8081/v1", "Kagan-Bilge-embedding-1B", api_key="...")
+lib = Library(embedder=embedder, embed_on_index=False)  # indexing and searching only store text
+lib.index_folder(folder, progress=lambda done, total, name: ...)
+lib.embed_missing(progress=lambda done, total: ..., stop=event.is_set)  # may run in another thread
+hits = lib.search("Kara cisim nedir?")  # each hit has a score: cosine similarity, or None without a vector
+```
+
+- `embed_missing` has its own database connection and may run while the same `Library` searches and indexes.
+  Everything else of one `Library` is for one thread at a time; a second thread can open its own.
+- `embed_missing` returns the number of chunks it embedded. After `stop`, the next call goes on from there.
+- When a request to the embedding server fails, `embedder.available` turns False and search goes on by keyword;
+  set it to True to try the server again.
